@@ -8,7 +8,7 @@ _BASH_COMPLETION = """_scry_completions() {
         prev="${COMP_WORDS[COMP_CWORD-1]}"
     }
 
-    local commands="name text type color cmc keyword oracle fuzzy random search price image deck update reindex doctor completion version help"
+    local commands="name text type color cmc keyword oracle rulings fuzzy random search price image deck update reindex doctor completion version help"
     local flags="--limit --commander --legal --exact --sort --size --out --border --format --pretty --json --jsonl --csv --tsv --no-db --version -v --help -h"
 
     if [[ "$cur" == -* ]]; then
@@ -64,6 +64,7 @@ _scry() {
         'cmc:Search by mana value'
         'keyword:Search by keyword ability'
         'oracle:Canonical card text only'
+        'rulings:Official WotC/Scryfall rulings for a card'
         'fuzzy:Fuzzy name search'
         'random:Get a random card'
         'search:General search across name + text + type'
@@ -129,6 +130,7 @@ complete -c scry -c scryfall -n "__fish_use_subcommand" -a color -d "Search by c
 complete -c scry -c scryfall -n "__fish_use_subcommand" -a cmc -d "Search by mana value"
 complete -c scry -c scryfall -n "__fish_use_subcommand" -a keyword -d "Search by keyword ability"
 complete -c scry -c scryfall -n "__fish_use_subcommand" -a oracle -d "Canonical card text only"
+complete -c scry -c scryfall -n "__fish_use_subcommand" -a rulings -d "Official WotC/Scryfall rulings for a card"
 complete -c scry -c scryfall -n "__fish_use_subcommand" -a fuzzy -d "Fuzzy name search"
 complete -c scry -c scryfall -n "__fish_use_subcommand" -a random -d "Get a random card"
 complete -c scry -c scryfall -n "__fish_use_subcommand" -a search -d "General search across name + text + type"

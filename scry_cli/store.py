@@ -118,7 +118,8 @@ def build_db(verbose=True):
         try:
             conn.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
             conn.execute("CREATE TABLE cards(rid INTEGER PRIMARY KEY, name TEXT,"
-                         " name_lc TEXT NOT NULL, cmc REAL, lang TEXT, data TEXT NOT NULL)")
+                         " name_lc TEXT NOT NULL, cmc REAL, lang TEXT,"
+                         " oracle_id TEXT, data TEXT NOT NULL)")
             conn.execute("CREATE VIRTUAL TABLE cards_ft USING fts5("
                          "name, oracle_text, type_line, tokenize='trigram')")
             conn.execute("CREATE TABLE colors(rid INTEGER NOT NULL, color TEXT NOT NULL)")
@@ -138,6 +139,7 @@ def build_db(verbose=True):
                     s = slim_card(raw)
                     rows.append((n, s.get("name"), (s.get("name") or "").lower(),
                                  s.get("cmc"), s.get("lang", "en"),
+                                 raw.get("oracle_id") or "",
                                  json.dumps(s, ensure_ascii=False)))
                     ft_rows.append((n, s.get("name") or "", s.get("oracle_text") or "",
                                     s.get("type_line") or ""))
@@ -146,7 +148,7 @@ def build_db(verbose=True):
                     for col in (raw.get("color_identity") or []):
                         color_rows.append((n, col))
 
-            conn.executemany("INSERT INTO cards VALUES(?,?,?,?,?,?)", rows)
+            conn.executemany("INSERT INTO cards VALUES(?,?,?,?,?,?,?)", rows)
             conn.executemany("INSERT INTO cards_ft(rowid,name,oracle_text,type_line)"
                              " VALUES(?,?,?,?)", ft_rows)
             conn.executemany("INSERT INTO colors VALUES(?,?)", color_rows)
@@ -502,3 +504,75 @@ def record_daily_prices(source=None, date_int=None):
     except Exception as e:
         warn(f"Failed to record daily prices: {e}")
         return 0
+
+
+# ── Official rulings storage (sidecar DB keyed by oracle_id) ────────────
+
+def build_rulings_db(rulings_iter, verbose=True):
+    """Build rulings.db from an iterable of Scryfall ruling dicts via atomic swap."""
+    sq = _sqlite_module()
+    if sq is None:
+        warn("sqlite3 is not available; cannot build rulings index")
+        return 0
+    db_path = state.RULINGS_DB_PATH
+    cache_dir = os.path.dirname(db_path)
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+    tmp_path = "%s.build.%d.tmp" % (db_path, os.getpid())
+    try:
+        conn = sq.connect(tmp_path)
+        try:
+            conn.execute(
+                "CREATE TABLE rulings("
+                "oracle_id TEXT NOT NULL, published_at TEXT NOT NULL,"
+                " source TEXT NOT NULL, comment TEXT NOT NULL)"
+            )
+            rows = []
+            for r in rulings_iter:
+                oid = r.get("oracle_id")
+                comment = r.get("comment")
+                if not oid or not comment:
+                    continue
+                rows.append((oid, r.get("published_at") or "", r.get("source") or "", comment))
+            conn.executemany("INSERT INTO rulings VALUES(?,?,?,?)", rows)
+            conn.execute("CREATE INDEX rulings_oracle_id ON rulings(oracle_id)")
+            conn.commit()
+        finally:
+            conn.close()
+        os.replace(tmp_path, db_path)
+        if verbose:
+            warn("✓ rulings index built: %s rulings, %.1f MB" %
+                 (format(len(rows), ","), os.path.getsize(db_path) / (1024 * 1024)))
+        return len(rows)
+    except Exception as e:
+        warn(f"Failed to build rulings index: {e}")
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        return 0
+
+
+def get_rulings(oracle_id):
+    """Return chronological rulings for `oracle_id`, or None if rulings.db is missing."""
+    sq = _sqlite_module()
+    db_path = state.RULINGS_DB_PATH
+    if sq is None or not os.path.exists(db_path):
+        return None
+    if not oracle_id:
+        return []
+    try:
+        conn = sq.connect(db_path)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            rows = conn.execute(
+                "SELECT published_at, source, comment FROM rulings"
+                " WHERE oracle_id = ? ORDER BY published_at ASC, rowid ASC",
+                (oracle_id,),
+            ).fetchall()
+            return [{"published_at": d, "source": s, "comment": t} for d, s, t in rows]
+        finally:
+            conn.close()
+    except Exception as e:
+        warn(f"Failed to read rulings index: {e}")
+        return None

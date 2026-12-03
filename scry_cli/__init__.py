@@ -27,6 +27,7 @@ from .display import (  # noqa: F401
     display_card,
     display_oracle_card,
     display_price_card,
+    display_rulings,
 )
 from .mcp import run_mcp_server  # noqa: F401
 from .project import emit_records, emit_single, slim_card, text_card  # noqa: F401
@@ -39,9 +40,18 @@ from .search import (  # noqa: F401
     search_name,
     search_oracle,
     search_random,
+    search_rulings,
     search_text,
     search_type,
     sort_results,
 )
 from .state import c, fmt, machine_mode, resolve_format, warn  # noqa: F401
-from .store import build_db, check_cache_age, db_status, load_cards, open_db  # noqa: F401
+from .store import (  # noqa: F401
+    build_db,
+    build_rulings_db,
+    check_cache_age,
+    db_status,
+    get_rulings,
+    load_cards,
+    open_db,
+)

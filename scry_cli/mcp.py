@@ -22,6 +22,7 @@ from .search import (
     search_keyword,
     search_name,
     search_oracle,
+    search_rulings,
     search_text,
 )
 from .store import DB_PATH, ORACLE_PATH, SCHEMA_VERSION, db_status, load_cards
@@ -185,6 +186,24 @@ TOOLS = [
             "required": ["deck"],
         },
     },
+    {
+        "name": "scryfall_rulings",
+        "description": (
+            "Look up official Wizards of the Coast / Scryfall rules rulings for a "
+            "Magic: The Gathering card from the local offline cache. Use this for "
+            "rules questions and edge-case card interactions."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Card name, e.g. 'Lightning Greaves' or 'Sol Ring'",
+                },
+            },
+            "required": ["name"],
+        },
+    },
 ]
 
 
@@ -336,6 +355,33 @@ def _tool_deck(args: dict[str, Any]) -> str:
     return json.dumps(res, indent=2, ensure_ascii=False)
 
 
+def _tool_rulings(args: dict[str, Any]) -> str:
+    name = str(args.get("name", "")).strip()
+    if not name:
+        raise ValueError("Parameter 'name' cannot be empty.")
+
+    load_cards()
+    card_name, oracle_id, rulings = search_rulings(name)
+    if card_name is None:
+        return json.dumps({"query": name, "error": "card_not_found", "rulings": []}, indent=2)
+    if rulings is None:
+        return json.dumps(
+            {
+                "query": name,
+                "name": card_name,
+                "oracle_id": oracle_id,
+                "error": "rulings_not_cached",
+                "hint": "Run 'scry update' to download the local rulings cache.",
+            },
+            indent=2,
+        )
+    return json.dumps(
+        {"name": card_name, "oracle_id": oracle_id, "rulings": rulings},
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
 TOOL_DISPATCH = {
     "scryfall_oracle": _tool_oracle,
     "scryfall_search": _tool_search,
@@ -343,6 +389,7 @@ TOOL_DISPATCH = {
     "scryfall_price": _tool_price,
     "scryfall_doctor": _tool_doctor,
     "scryfall_deck": _tool_deck,
+    "scryfall_rulings": _tool_rulings,
 }
 
 

@@ -16,6 +16,7 @@ Commands:
   cmc <number>        Search by mana value (exact or <=  / >=)
   keyword <query>     Search by keyword (Flying, Trample, etc.)
   oracle <name>       Canonical card text only, deduplicated across printings
+  rulings <name>      Official WotC/Scryfall rulings for a card (offline cache)
   fuzzy <query>        Fuzzy name search (handles typos, partial names)
   random              Get a random card
   search <query>      General search across name + text + type
@@ -64,6 +65,7 @@ Examples:
   scry name "Sol Ring" --legal commander --limit 5
   scry oracle "Sol Ring"
   scry oracle "Elemental" --limit 999
+  scry rulings "Lightning Greaves"
   scry fuzzy "sol rng"
   scry fuzzy "jac bele"
   scry price "Sol Ring"
@@ -86,6 +88,7 @@ from .display import (
     display_deck_analysis,
     display_oracle_card,
     display_price_card,
+    display_rulings,
     handle_image,
 )
 from .project import emit_records, emit_single, slim_card, text_card  # noqa: F401
@@ -97,6 +100,7 @@ from .search import (
     search_name,
     search_oracle,
     search_random,
+    search_rulings,
     search_text,
     search_type,
 )
@@ -115,6 +119,7 @@ from .store import (
     _sqlite_module,
     _sqlite_supports_fts5,
     build_db,
+    build_rulings_db,
     db_status,
     load_cards,
 )
@@ -251,10 +256,12 @@ def handle_update(options=None):
         sys.exit(1)
 
     download_url = None
+    rulings_url = None
     for item in bulk_data.get("data", []):
         if item.get("type") == "oracle_cards":
             download_url = item.get("jsonl_download_uri")
-            break
+        elif item.get("type") == "rulings":
+            rulings_url = item.get("download_uri")
 
     if not download_url:
         warn('✗ Could not find oracle_cards download URL.')
@@ -342,6 +349,23 @@ def handle_update(options=None):
         warn("sqlite3/FTS5 unavailable in this Python build;"
              " queries will use the JSONL scan path.")
 
+    # Refresh the local rulings cache (non-fatal if unavailable).
+    if rulings_url and _sqlite_module() is not None:
+        warn("Downloading official rulings...")
+        try:
+            req = urllib.request.Request(
+                rulings_url,
+                headers={"User-Agent": "scry-terminal/1.0", "Accept-Encoding": "gzip"},
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw_bytes = resp.read()
+                if resp.headers.get("Content-Encoding", "").lower() == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
+                    raw_bytes = gzip.decompress(raw_bytes)
+            rulings_data = json.loads(raw_bytes.decode("utf-8"))
+            build_rulings_db(rulings_data, verbose=True)
+        except Exception as e:
+            warn(f"Rulings update skipped: {e}")
+
     # Price history update: opt-in interactive prompt or via --prices flag
     if options is None:
         options = {}
@@ -405,8 +429,8 @@ def handle_deck(query, options):
         display_deck_analysis(res)
 
 VALID_COMMANDS = {"name", "text", "type", "color", "cmc", "keyword", "fuzzy", "random",
-                  "search", "price", "image", "update", "reindex", "doctor", "oracle", "mcp", "deck",
-                  "completion", "version"}
+                  "search", "price", "image", "update", "reindex", "doctor", "oracle", "rulings",
+                  "mcp", "deck", "completion", "version"}
 
 # ── Index maintenance commands (Option C) ───────────────────────────────
 def handle_reindex():
@@ -470,6 +494,17 @@ def handle_doctor():
 
     use_db = bool(sq and fts_ok and not stale and os.path.exists(DB_PATH))
     lines.append(("queries would use", "SQLite index" if use_db else "JSONL full scan"))
+    if os.path.exists(state.RULINGS_DB_PATH) and sq:
+        try:
+            rconn = sq.connect(state.RULINGS_DB_PATH)
+            r_rows = rconn.execute("SELECT count(*) FROM rulings").fetchone()[0]
+            rconn.close()
+            r_mb = os.path.getsize(state.RULINGS_DB_PATH) / (1024 * 1024)
+            lines.append(("rulings cache", "%s rulings (%.1f MB)" % (format(r_rows, ","), r_mb)))
+        except Exception as e:
+            lines.append(("rulings cache", "FAILED: %s" % e))
+    else:
+        lines.append(("rulings cache", "missing (run 'scry update')"))
     width = max(len(k) for k, _ in lines)
     print()
     for k, v in lines:
@@ -527,6 +562,43 @@ def _handle_oracle(query, options):
     for i, (card, n) in enumerate(records, 1):
         display_oracle_card(card, printings=n, index=i)
     print()
+
+
+def _handle_rulings(query, options):
+    """`rulings <name>`: official Scryfall/WotC rulings from the local offline cache."""
+    if options.get("commander") or options.get("legal"):
+        warn("rulings ignores --commander/--legal (single-card lookup)")
+    if options.get("sort"):
+        warn("rulings ignores --sort (rulings are ordered chronologically)")
+
+    if machine_mode() and state.MODE in ("csv", "tsv"):
+        emit_single({"error": "unsupported_format", "format": state.MODE,
+                     "command": "rulings", "valid_formats": ["pretty", "json", "jsonl"]})
+        sys.exit(1)
+
+    card_name, oracle_id, rulings = search_rulings(query)
+    if card_name is None:
+        if machine_mode():
+            emit_single({"error": "card_not_found", "query": query})
+        else:
+            print("\n  No cards found matching your search.")
+            print(f"  Try 'scry fuzzy \"{query}\"' for typo tolerance.\n")
+        sys.exit(1)
+
+    if rulings is None:
+        if machine_mode():
+            emit_single({"error": "rulings_not_cached", "name": card_name,
+                         "hint": "Run 'scry update' to download the local rulings cache."})
+        else:
+            print("\n  " + c("✗ Local rulings cache not found.", "1;31"))
+            print("  Run 'scry update' to download official rulings for offline lookup.\n")
+        sys.exit(1)
+
+    if machine_mode():
+        emit_single({"name": card_name, "oracle_id": oracle_id, "rulings": rulings})
+        return
+
+    display_rulings(card_name, rulings)
 
 # ── Main ────────────────────────────────────────────────────────────────
 def main():
@@ -694,6 +766,9 @@ def main():
         # Own shape (records + printing counts, text-only projection), so it
         # bypasses the shared filter/sort/emit block below.
         _handle_oracle(query, options)
+        return
+    elif command == "rulings":
+        _handle_rulings(query, options)
         return
     elif command == "random":
         results = search_random(commander=commander, legal=legal)

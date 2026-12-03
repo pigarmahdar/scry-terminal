@@ -19,6 +19,7 @@ from .store import (
     _like_pattern,
     _query_cards,
     _substr_cards,
+    get_rulings,
 )
 
 # ── Canonical card-text lookup (`oracle`) ────────────────────────────────
@@ -123,6 +124,62 @@ def search_oracle(query, limit=None):
     ordered_subs = sorted(subs, key=lambda t: t[0])
     taken = ordered_subs[:limit] if limit else ordered_subs
     return ([(c, 1) for _, c in taken], len(ordered_subs), "substr")
+
+
+def search_rulings(query):
+    """Offline rulings lookup: resolve card name -> oracle_id -> rulings.db.
+
+    Returns (card_name, oracle_id, rulings). card_name is None if no card
+    matched; rulings is None if rulings.db has not been built yet.
+    """
+    q = query.lower().strip('"')
+    card_name, oracle_id = None, None
+
+    if state.DB_MODE:
+        row = state.DB.execute(
+            "SELECT name, oracle_id FROM cards WHERE name_lc = ? ORDER BY rid LIMIT 1",
+            (q,),
+        ).fetchone()
+        if not row:
+            from . import aliases
+            canon = aliases.resolve_alias(q)
+            if canon:
+                row = state.DB.execute(
+                    "SELECT name, oracle_id FROM cards WHERE name_lc = ? ORDER BY rid LIMIT 1",
+                    (canon.lower(),),
+                ).fetchone()
+        if not row:
+            row = state.DB.execute(
+                "SELECT name, oracle_id FROM cards WHERE name_lc LIKE ? ESCAPE '\\'"
+                " ORDER BY rid LIMIT 1",
+                (_like_pattern(q),),
+            ).fetchone()
+        if row:
+            card_name, oracle_id = row[0], row[1] or ""
+    else:
+        sub_match = None
+        for card in state.CARDS:
+            name_lc = str(card.get("name") or "").lower()
+            if name_lc == q:
+                card_name, oracle_id = card.get("name"), card.get("oracle_id") or ""
+                break
+            if sub_match is None and q in name_lc:
+                sub_match = card
+        if card_name is None:
+            from . import aliases
+            canon = aliases.resolve_alias(q)
+            if canon:
+                canon_lc = canon.lower()
+                for card in state.CARDS:
+                    if str(card.get("name") or "").lower() == canon_lc:
+                        card_name, oracle_id = card.get("name"), card.get("oracle_id") or ""
+                        break
+        if card_name is None and sub_match is not None:
+            card_name, oracle_id = sub_match.get("name"), sub_match.get("oracle_id") or ""
+
+    if card_name is None:
+        return (None, None, [])
+    return (card_name, oracle_id, get_rulings(oracle_id))
 
 # ── Search functions ────────────────────────────────────────────────────
 # Each returns a list of card dicts in cache order, whether served from the

@@ -95,6 +95,23 @@ def display_oracle_card(card, printings=1, index=None):
         print(f"       {line}")
 
 
+def display_rulings(card_name, rulings):
+    """Render official Scryfall/WotC rulings for a card."""
+    import textwrap
+
+    print("\n  " + c(f"Rulings — {card_name}", "1;33"))
+    if not rulings:
+        print(f"  No official rulings on file for {card_name}.\n")
+        return
+    for r in rulings:
+        date = r.get("published_at") or "—"
+        wrapped = textwrap.wrap(r.get("comment") or "", width=76) or [""]
+        print(f"\n  {c(date, '2')}  {wrapped[0]}")
+        for cont in wrapped[1:]:
+            print(f"              {cont}")
+    print()
+
+
 def display_api_card(card):
     """Display a card from API JSON (same format as Oracle cache but may have extra fields)."""
     name = card.get("name", "Unknown")
