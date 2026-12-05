@@ -82,7 +82,7 @@ import os
 import sys
 
 from . import __version__, state
-from .api import SCRYFALL_API, handle_fuzzy  # noqa: F401
+from .api import handle_fuzzy
 from .display import (
     display_card,
     display_deck_analysis,
@@ -91,7 +91,7 @@ from .display import (
     display_rulings,
     handle_image,
 )
-from .project import emit_records, emit_single, slim_card, text_card  # noqa: F401
+from .project import emit_records, emit_single, oracle_record
 from .search import (
     search_cmc,
     search_color,
@@ -105,8 +105,6 @@ from .search import (
     search_type,
 )
 from .state import (
-    DB_PATH,
-    ORACLE_PATH,
     SCHEMA_VERSION,
     _colors_enabled,
     c,
@@ -132,7 +130,7 @@ def parse_args(args):
     query_parts = []
     options = {"limit": 10, "commander": None, "legal": None, "exact": False, "sort": None,
                "size": None, "out": None, "border": None, "format": None, "commander_card": None,
-               "prices": None, "help": False, "version": False}
+               "help": False, "version": False}
 
     i = 0
     while i < len(args):
@@ -189,14 +187,11 @@ def parse_args(args):
             # Escape hatch: force the legacy JSONL scan path (debugging/parity).
             state.FORCE_NO_DB = True  # module attr: parse_args can't `global` across modules
             i += 1
-        elif arg in ("--prices", "-p"):
-            options["prices"] = True
-            i += 1
-        elif arg == "--no-prices":
-            options["prices"] = False
-            i += 1
         elif arg == "--offline":
             options["offline"] = True
+            i += 1
+        elif arg == "--online":
+            options["offline"] = False
             i += 1
         elif arg in ("--version", "-v", "-V"):
             options["version"] = True
@@ -219,7 +214,7 @@ def parse_args(args):
     return command, query, options
 
 # ── Update cache ─────────────────────────────────────────────────────
-def handle_update(options=None):
+def handle_update():
     """Download the latest Oracle Cards bulk data from Scryfall."""
     import gzip
     import shutil
@@ -227,20 +222,22 @@ def handle_update(options=None):
     import urllib.request
 
     from .store import record_daily_prices
-    cache_dir = os.path.dirname(ORACLE_PATH)
-    os.makedirs(cache_dir, exist_ok=True)
+    oracle_path = state.ORACLE_PATH
+    cache_dir = os.path.dirname(oracle_path)
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
 
     try:
-        _, _, free = shutil.disk_usage(cache_dir)
+        _, _, free = shutil.disk_usage(cache_dir or ".")
         free_mb = free / (1024 * 1024)
         if free_mb < 350:
             warn(f"Warning: Low disk space ({free_mb:.0f} MB available). Cache setup requires ~350 MB.")
     except Exception:
         pass
 
-    gz_path = ORACLE_PATH + ".gz"
+    gz_path = oracle_path + ".gz"
     gz_part = gz_path + ".part"
-    backup_path = ORACLE_PATH + ".backup"
+    backup_path = oracle_path + ".backup"
 
     # 1. Get the download URL
     warn("Fetching Scryfall bulk-data catalogue...")
@@ -300,35 +297,34 @@ def handle_update(options=None):
         warn('✗ Downloaded file is empty.')
         sys.exit(1)
 
-    # 3. Decompress and replace
+    # 3. Decompress and replace (count lines during stream to avoid a second 200 MB read)
     warn("Decompressing...")
+    line_count = 0
     try:
         # Back up existing cache
-        if os.path.exists(ORACLE_PATH):
-            shutil.copy2(ORACLE_PATH, backup_path)
+        if os.path.exists(oracle_path):
+            shutil.copy2(oracle_path, backup_path)
 
-        with gzip.open(gz_path, "rb") as f_in:
-            with open(ORACLE_PATH, "wb") as f_out:
-                shutil.copyfileobj(f_in, f_out)
+        with gzip.open(gz_path, "rb") as f_in, open(oracle_path, "wb") as f_out:
+            while True:
+                chunk = f_in.read(1 << 20)
+                if not chunk:
+                    break
+                line_count += chunk.count(b"\n")
+                f_out.write(chunk)
 
         os.remove(gz_path)
     except Exception as e:
         # Restore backup on failure
         if os.path.exists(backup_path):
-            shutil.move(backup_path, ORACLE_PATH)
+            shutil.move(backup_path, oracle_path)
         if os.path.exists(gz_path):
             os.remove(gz_path)
         warn('✗ Decompression failed: ' + str(e))
         sys.exit(1)
 
-    # 4. Count and report
-    line_count = 0
-    with open(ORACLE_PATH, "r", encoding="utf-8") as f:
-        for line in f:
-            if line.strip():
-                line_count += 1
-
-    file_size = os.path.getsize(ORACLE_PATH)
+    # 4. Report
+    file_size = os.path.getsize(oracle_path)
     size_mb = file_size / (1024 * 1024)
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -337,14 +333,15 @@ def handle_update(options=None):
         os.remove(backup_path)
 
     print('\n  ' + c('✓ Oracle cache updated: ' + timestamp, '1;32'), file=sys.stderr)
-    print(f"    File:  {ORACLE_PATH}", file=sys.stderr)
+    print(f"    File:  {oracle_path}", file=sys.stderr)
     print(f"    Size:  {size_mb:.1f} MB", file=sys.stderr)
     print(f"    Cards: {line_count:,}\n", file=sys.stderr)
 
-    # Refresh the derived search index so queries stay fast after an update.
+    # Refresh the derived search index (and piggyback daily price snapshot on the same JSONL pass).
+    built_ok = False
     if _sqlite_supports_fts5(_sqlite_module()):
         warn("Rebuilding search index...")
-        build_db(verbose=True)
+        built_ok = build_db(verbose=True, record_prices=True)
     else:
         warn("sqlite3/FTS5 unavailable in this Python build;"
              " queries will use the JSONL scan path.")
@@ -366,29 +363,11 @@ def handle_update(options=None):
         except Exception as e:
             warn(f"Rulings update skipped: {e}")
 
-    # Price history update: opt-in interactive prompt or via --prices flag
-    if options is None:
-        options = {}
-    want_prices = options.get("prices")
-    if want_prices is None:
-        if sys.stdin.isatty():
-            try:
-                sys.stderr.write("  Update price history? [y/N]: ")
-                sys.stderr.flush()
-                ans = sys.stdin.readline().strip().lower()
-                want_prices = ans in ("y", "yes")
-            except (EOFError, KeyboardInterrupt):
-                want_prices = False
-        else:
-            want_prices = False
-
-    if want_prices:
-        warn("Recording price history snapshot...")
-        count = record_daily_prices(ORACLE_PATH)
-        print(f"    {c('✓ Recorded daily price snapshot', '1;32')} ({count:,} cards)\n", file=sys.stderr)
-    else:
-        # Background record quietly so history accumulates
-        record_daily_prices(ORACLE_PATH)
+    # Fallback price snapshot only if build_db didn't run or failed.
+    if not built_ok:
+        count = record_daily_prices(oracle_path)
+        if count:
+            warn(f"✓ recorded daily price snapshot ({count:,} cards)")
 
 def handle_deck(query, options):
     load_cards()
@@ -417,7 +396,7 @@ def handle_deck(query, options):
 
     target_format = options.get("legal") or "commander"
     commander_override = options.get("commander_card")
-    offline = options.get("offline", False)
+    offline = options.get("offline", True)
     from .deck import run_deck_analysis
     res = run_deck_analysis(deck_content, deck_name=deck_name, target_format=target_format,
                             commander_override=commander_override, offline=offline)
@@ -436,8 +415,8 @@ VALID_COMMANDS = {"name", "text", "type", "color", "cmc", "keyword", "fuzzy", "r
 def handle_reindex():
     """Rebuild the SQLite sidecar from the JSONL cache."""
     import time
-    if not os.path.exists(ORACLE_PATH):
-        warn("Oracle cache not found at %s — run 'scry update' first." % ORACLE_PATH)
+    if not os.path.exists(state.ORACLE_PATH):
+        warn("Oracle cache not found at %s — run 'scry update' first." % state.ORACLE_PATH)
         sys.exit(1)
     sq = _sqlite_module()
     if sq is None or not _sqlite_supports_fts5(sq):
@@ -451,30 +430,32 @@ def handle_reindex():
 
 def handle_doctor():
     """Report index health: staleness, schema version, FTS5, row-count parity."""
+    oracle_path = state.ORACLE_PATH
+    db_path = state.DB_PATH
     sq = _sqlite_module()
     fts_ok = _sqlite_supports_fts5(sq)
     stale, reason = db_status()
     lines = []
-    lines.append(("jsonl", "%s" % ORACLE_PATH))
-    lines.append(("jsonl size", "%.1f MB" % (os.path.getsize(ORACLE_PATH) / (1024*1024))
-                  if os.path.exists(ORACLE_PATH) else "MISSING"))
+    lines.append(("jsonl", "%s" % oracle_path))
+    lines.append(("jsonl size", "%.1f MB" % (os.path.getsize(oracle_path) / (1024*1024))
+                  if os.path.exists(oracle_path) else "MISSING"))
     lines.append(("sqlite3", "available (%s)" % sq.sqlite_version if sq else "UNAVAILABLE"))
     lines.append(("fts5 + trigram", "ok" if fts_ok else "unavailable -> JSONL path"))
-    if os.path.exists(DB_PATH):
-        lines.append(("index", DB_PATH))
+    if os.path.exists(db_path):
+        lines.append(("index", db_path))
         lines.append(("index size", "%.1f MB (+ WAL siblings while open)" %
-                      (os.path.getsize(DB_PATH) / (1024*1024))))
+                      (os.path.getsize(db_path) / (1024*1024))))
         lines.append(("status", "fresh" if not stale else "STALE: %s" % reason))
         try:
-            conn = sq.connect(DB_PATH)
+            conn = sq.connect(db_path)
             meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
             db_rows = conn.execute("SELECT count(*) FROM cards").fetchone()[0]
             ft_rows = conn.execute("SELECT count(*) FROM cards_ft").fetchone()[0]
             color_rows = conn.execute("SELECT count(*) FROM colors").fetchone()[0]
             conn.close()
             jsonl_rows = 0
-            if os.path.exists(ORACLE_PATH):
-                with open(ORACLE_PATH, "rb") as f:
+            if os.path.exists(oracle_path):
+                with open(oracle_path, "rb") as f:
                     for chunk in iter(lambda: f.read(1 << 20), b""):
                         jsonl_rows += chunk.count(b"\n")
             lines.append(("schema_version", "%s (expected %s)" %
@@ -492,7 +473,7 @@ def handle_doctor():
         lines.append(("index", "not built yet (runs automatically on next query,"
                                " or 'scry reindex')"))
 
-    use_db = bool(sq and fts_ok and not stale and os.path.exists(DB_PATH))
+    use_db = bool(sq and fts_ok and not stale and os.path.exists(db_path))
     lines.append(("queries would use", "SQLite index" if use_db else "JSONL full scan"))
     if os.path.exists(state.RULINGS_DB_PATH) and sq:
         try:
@@ -537,12 +518,7 @@ def _handle_oracle(query, options):
         if total > shown:
             warn(f"{shown} of {total} matches shown (use --limit {total} for all)")
         # Same array-vs-lines contract emit_records() upholds for other commands.
-        payloads = []
-        for card, n in records:
-            out = text_card(card)
-            if n > 1:
-                out["printings"] = n
-            payloads.append(out)
+        payloads = [oracle_record(card, n) for card, n in records]
         if state.MODE == "json":
             json.dump(payloads, sys.stdout, ensure_ascii=False, default=str)
             sys.stdout.write("\n")
@@ -633,7 +609,7 @@ def main():
 
     # Handle update command (doesn't need card data)
     if command == "update":
-        handle_update(options)
+        handle_update()
         return
 
     # Index maintenance (doesn't need card data loaded)
@@ -707,11 +683,12 @@ def main():
     # Load cards
     load_cards()
 
-    # Validate commander if specified
+    # Validate and resolve commander once (reused directly by search_* below)
+    commander = None
     if options["commander"]:
         try:
             from .search import _resolve_commander_identity
-            _resolve_commander_identity(options["commander"])
+            commander = _resolve_commander_identity(options["commander"])
         except ValueError as e:
             if machine_mode():
                 emit_single({"error": "invalid_commander", "details": str(e)})
@@ -721,7 +698,6 @@ def main():
             sys.exit(1)
 
     limit = options["limit"]
-    commander = options["commander"]
     legal = options["legal"]
     sort = options["sort"]
     if command == "price" and not sort:
@@ -777,15 +753,6 @@ def main():
     elif command == "price":
         results = search_name(query, exact=options["exact"], limit=limit,
                               commander=commander, legal=legal, sort=sort)
-        if machine_mode():
-            # Numeric prices for clean comparisons; keep every field from the projector
-            for r in results:
-                p = r.get("prices", {})
-                for k in ("usd", "usd_foil", "usd_etched", "eur", "eur_foil", "tix"):
-                    try:
-                        p[k] = float(p[k]) if p.get(k) is not None else None
-                    except (TypeError, ValueError):
-                        p[k] = None
 
     total = getattr(results, "total", len(results))
     shown = len(results)

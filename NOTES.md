@@ -3,8 +3,8 @@
 This repository is linked with notes in the **[Bacon Notes](obsidian://open?vault=Bacon%20Notes)** Obsidian vault.
 
 - **Vault Location**: `Bacon Notes/1. Personal/Github Projects/scry-terminal`
-- **Reveal in Finder**: [Open Notes Folder](file:///Users/pigarmahdargmail.com/Documents/Bacon%20Notes/1.%20Personal/Github%20Projects/scry-terminal)
-- **Local Repository**: `/Users/pigarmahdargmail.com/Developer/Scry-Terminal`
+- **Reveal in Finder**: [Open Notes Folder](file:///Users/pigarmahdar/Documents/Bacon%20Notes/1.%20Personal/Github%20Projects/scry-terminal)
+- **Local Repository**: `/Users/pigarmahdar/Developer/scry-terminal`
 
 ---
 

@@ -101,6 +101,18 @@ class TestPriceHistoryStore(unittest.TestCase):
         hist_unknown = get_price_history("nonexistent card")
         self.assertEqual(hist_unknown, [])
 
+    def test_get_price_history_returns_most_recent_chronologically(self):
+        for day, price in [(20261001, 1.0), (20261002, 2.0), (20261003, 3.0), (20261004, 4.0), (20261005, 5.0)]:
+            record_daily_prices(
+                source=[{"name": "Sol Ring", "prices": {"usd": str(price)}}],
+                date_int=day,
+            )
+        hist = get_price_history("sol ring", currency="usd", limit=3)
+        self.assertEqual(
+            hist,
+            [("2026-10-03", 3.0), ("2026-10-04", 4.0), ("2026-10-05", 5.0)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -237,5 +237,63 @@ class TestOnboarding(unittest.TestCase):
         mock_update.assert_called_once()
 
 
+class TestOfflineAndLatencyInvariants(unittest.TestCase):
+
+    def setUp(self):
+        from scry_cli import state
+        self._orig_db = state.DB
+        self._orig_db_mode = state.DB_MODE
+        self._orig_cards = state.CARDS
+        state.DB = None
+        state.DB_MODE = False
+        state.CARDS = [
+            {
+                "name": "Sol Ring",
+                "mana_cost": "{1}",
+                "cmc": 1.0,
+                "type_line": "Artifact",
+                "colors": [],
+                "color_identity": [],
+                "oracle_text": "{T}: Add {C}{C}.",
+                "legalities": {"commander": "legal"},
+                "prices": {"usd": "1.20"},
+            }
+        ]
+
+    def tearDown(self):
+        from scry_cli import state
+        state.DB = self._orig_db
+        state.DB_MODE = self._orig_db_mode
+        state.CARDS = self._orig_cards
+
+    def test_commander_resolution_stays_offline(self):
+        from scry_cli import search
+        with mock.patch("scry_cli.api.scryfall_fuzzy") as mock_fuzzy:
+            with self.assertRaises(ValueError):
+                search._resolve_commander_identity("NonExistentCommanderXYZ")
+            mock_fuzzy.assert_not_called()
+
+    def test_resolve_fuzzy_exact_local_skips_network(self):
+        from scry_cli import api
+        with mock.patch("scry_cli.api.scryfall_fuzzy") as mock_fuzzy, \
+             mock.patch("scry_cli.api.scryfall_autocomplete") as mock_ac:
+            res = api.resolve_fuzzy("Sol Ring")
+            self.assertEqual(res["matched_name"], "Sol Ring")
+            self.assertEqual(res["match"]["name"], "Sol Ring")
+            mock_fuzzy.assert_not_called()
+            mock_ac.assert_not_called()
+
+    def test_resolve_fuzzy_network_down_fails_fast_to_local(self):
+        from scry_cli import api
+        with mock.patch("scry_cli.api.scryfall_fuzzy",
+                        return_value={"error": True, "status": 0, "body": {"details": "offline"}}) as mock_fuzzy, \
+             mock.patch("scry_cli.api.scryfall_autocomplete") as mock_ac:
+            res = api.resolve_fuzzy("Sol Rng")
+            self.assertEqual(res["matched_name"], "Sol Ring")
+            self.assertEqual(res["match"]["name"], "Sol Ring")
+            mock_fuzzy.assert_called_once_with("Sol Rng")
+            mock_ac.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

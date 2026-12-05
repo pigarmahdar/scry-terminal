@@ -377,6 +377,17 @@ class TestDeckResolutionFallback(unittest.TestCase):
         self.assertEqual(res["resolved_aliases"][0]["canonical"], "Command Tower")
 
     @mock.patch("scry_cli.api.scryfall_fuzzy")
+    def test_default_resolution_is_offline(self, mock_fuzzy):
+        state.CARDS = []
+        state.DB_MODE = False
+
+        entries = [{"count": 1, "name": "Totally Unknown Promo Card", "section": "main"}]
+        resolved, unresolved = deck.resolve_deck_cards(entries)
+        self.assertEqual(resolved, [])
+        self.assertEqual(unresolved, ["Totally Unknown Promo Card"])
+        mock_fuzzy.assert_not_called()
+
+    @mock.patch("scry_cli.api.scryfall_fuzzy")
     def test_online_fallback_resolution(self, mock_fuzzy):
         mock_fuzzy.return_value = {
             "name": "Sword of Truth and Justice",

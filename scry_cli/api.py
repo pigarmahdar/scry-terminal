@@ -8,11 +8,9 @@ import difflib
 import json
 import re
 
-from . import state
 from .project import emit_single, slim_card
-from .search import search_name
+from .search import _resolve_card_local, _similarity, search_name
 from .state import c, fmt, machine_mode
-from .store import _fts_phrase, _hydrate
 
 # display imports are local (inside handle_fuzzy) to avoid a module-level cycle:
 
@@ -54,21 +52,6 @@ def scryfall_autocomplete(query):
         return result["data"]
     return []
 
-def _similarity(query, name):
-    """Similarity score of query vs card name (0..1), with word-start bonus."""
-    q, n = query.lower(), name.lower()
-    ratio = difflib.SequenceMatcher(None, q, n).ratio()
-    # Bonus if every query word lines up with a word in the name
-    q_words = [w for w in re.split(r'\s+', q) if w]
-    n_words = re.split(r'\s+', n)
-    if q_words and all(any(nw.startswith(qw) or qw.startswith(nw) for nw in n_words) for qw in q_words):
-        return max(ratio, 0.95)
-    # Typo-tolerant: most query words found inside the name (e.g. "sol rng" → Sol Ring)
-    contained = sum(1 for qw in q_words if len(qw) >= 2 and qw in n)
-    if q_words and contained / len(q_words) >= 0.75:
-        return max(ratio, 0.85)
-    return ratio
-
 def _normalize_name(name):
     """Lowercase, drop punctuation — used for closest-match comparison."""
     return re.sub(r"[\u2019'\".,!?|()/\\:-]", "", name.lower()).strip()
@@ -82,34 +65,28 @@ def _api_closest_match(card, query):
     best = max(candidates, key=lambda c: _similarity(q_norm, _normalize_name(c)))
     return best if _similarity(q_norm, _normalize_name(best)) >= 0.6 else None
 
-def _all_db_cards():
-    """Every cached card as dicts, cache order. Used only by rare fallbacks."""
-    return _hydrate(state.DB.execute("SELECT data FROM cards ORDER BY rid").fetchall())
+def _resolve_card(query, offline=False):
+    """Resolve a card name to (card, similarity). Shared by image + machine paths.
 
-def _typo_candidates(words):
-    """Cards whose name shares a >=3-char substring with any of `words`.
-
-    Union of per-word trigram matches — a superset of the difflib-ratio>=0.6
-    set for words of that length, so it can over-select but never miss a
-    candidate the old full scan would have found.
+    Checks exact local/alias matches first so known cards resolve in <1 ms with
+    zero network round-trips; only hits Scryfall when local exact misses and
+    `offline` is False.
     """
-    seen, out = set(), []
-    for w in words:
-        for row in state.DB.execute(
-                "SELECT c.rid, c.data FROM cards c JOIN cards_ft f ON f.rowid = c.rid"
-                " WHERE f.name MATCH ? ORDER BY c.rid", (_fts_phrase(w),)):
-            if row[0] not in seen:
-                seen.add(row[0])
-                out.append(json.loads(row[1]))
-    return out
-
-def _resolve_card(query):
-    """Resolve a card name to (card, similarity). Shared by image + machine paths."""
     from . import aliases
     alias_canon = aliases.resolve_alias(query)
     lookup_query = alias_canon if alias_canon else query
 
-    # Step 1: Scryfall fuzzy lookup (handles typos + gives us image URLs)
+    # Step 1: Local exact match wins outright (avoids unnecessary HTTP round-trip)
+    local_exact = search_name(lookup_query, exact=True)
+    if not local_exact and lookup_query != query:
+        local_exact = search_name(query, exact=True)
+    if local_exact:
+        return local_exact[0], 1.0
+
+    if offline:
+        return _resolve_card_local(query)
+
+    # Step 2: Scryfall fuzzy lookup (handles typos + gives us image URLs)
     api_card = scryfall_fuzzy(lookup_query)
     if (not api_card or api_card.get("error")) and lookup_query != query:
         api_card = scryfall_fuzzy(query)
@@ -134,59 +111,11 @@ def _resolve_card(query):
         max_sim = max((_similarity(query, tn) for tn in target_names if tn), default=0.0)
         if lookup_query != query:
             max_sim = max(max_sim, _similarity(lookup_query, api_card.get("name", "")))
-        if max_sim < 0.55:
-            api_card = None
+        if max_sim >= 0.55:
+            return api_card, _similarity(query, api_card.get("name", ""))
 
-    # Step 2: Local cache candidates (exact match wins outright)
-    local_exact = search_name(lookup_query, exact=True)
-    if not local_exact and lookup_query != query:
-        local_exact = search_name(query, exact=True)
-    local_partial = [] if local_exact else search_name(lookup_query)
-    if not local_partial and lookup_query != query:
-        local_partial = search_name(query)
-
-    # Step 3: Typo tolerance — match each query word against cached card names
-    local_typo = []
-    if not local_exact and not local_partial and len(query.split()) >= 2:
-        q_words = [w.lower() for w in re.split(r'\s+', query) if len(w) >= 2]
-        # Candidate pool. Scoring all 38,708 names with difflib measured 778 ms,
-        # which alone would swamp a ~40 ms call, so under DB_MODE we first take
-        # the union of per-word trigram matches (each word shares >= 3 chars with
-        # a name word => it is in that word's trigram set => substring match on
-        # the FTS index finds it). Words shorter than 3 chars can't be routed
-        # through trigram, so any such word falls back to the full scan rather
-        # than risking a missed candidate — correctness over speed here.
-        if state.DB_MODE and q_words and all(len(w) >= 3 for w in q_words):
-            pool = _typo_candidates(q_words)
-        else:
-            pool = state.CARDS if not state.DB_MODE else _all_db_cards()
-        for card in pool:
-            n_words = re.split(r'\s+', card.get("name", "").lower())
-            hits = sum(1 for qw in q_words
-                       if any(difflib.SequenceMatcher(None, qw, nw).ratio() >= 0.6 for nw in n_words))
-            if hits == len(q_words):
-                local_typo.append(card)
-
-    card = None
-    sim = 0.0
-    if local_exact:
-        card = local_exact[0]
-        sim = 1.0
-    elif api_card and not isinstance(api_card.get("name"), list):
-        sim = _similarity(query, api_card.get("name", ""))
-        card = api_card
-    elif local_typo:
-        best = max(local_typo, key=lambda c: _similarity(query, c.get("name", "")))
-        card = best
-        sim = _similarity(query, best.get("name", ""))
-
-    # Step 4: Fall back to the best partial match from the local cache
-    if card is None and local_partial:
-        best = max(local_partial, key=lambda c: _similarity(query, c.get("name", "")))
-        card = best
-        sim = _similarity(query, best.get("name", ""))
-
-    return card, sim
+    # Step 3: Local offline fallback (typo -> partial)
+    return _resolve_card_local(query)
 
 
 # ── Fuzzy card resolution helper ─────────────────────────────────────────
@@ -213,8 +142,27 @@ def resolve_fuzzy(query):
             "sanity_rejected": False,
         }
 
+    # Step 0: Instant local exact/alias hit (zero network round-trips)
+    from . import aliases
+    alias_canon = aliases.resolve_alias(query)
+    local_exact = search_name(alias_canon or query, exact=True)
+    if not local_exact and alias_canon:
+        local_exact = search_name(query, exact=True)
+    if local_exact:
+        card = local_exact[0]
+        return {
+            "query": query,
+            "match": slim_card(card),
+            "candidates": [],
+            "raw_card": card,
+            "raw_result": None,
+            "matched_name": card.get("name"),
+            "sanity_rejected": False,
+        }
+
     # Step 1: Try Scryfall fuzzy match
     result = scryfall_fuzzy(query)
+    network_down = bool(result and result.get("error") and result.get("status") == 0)
 
     matched_name = None
     sanity_rejected = False
@@ -240,12 +188,12 @@ def resolve_fuzzy(query):
                     result = resolved
                     matched_name = resolved["name"]
 
-    # Step 2: Gather autocomplete suggestions (candidates)
+    # Step 2: Gather autocomplete suggestions (skip when network is unreachable)
     suggestions = []
-    if matched_name is None and query.strip():
+    if matched_name is None and not network_down and query.strip():
         # Scryfall's q= param treats leading "-" as negation; quote the query
         suggestions = scryfall_autocomplete('"' + query.strip('"') + '"')
-    if matched_name is None and not suggestions:
+    if matched_name is None and not network_down and not suggestions:
         suggestions = scryfall_autocomplete(query)
         if not suggestions:
             words = [w for w in query.split() if len(w) >= 3]
@@ -254,10 +202,10 @@ def resolve_fuzzy(query):
                 if suggestions:
                     break
 
-    # Step 2b: Local fallback — word-level typo matching against the cache
+    # Step 2b: Local fallback — strictly offline word-level typo matching
     local_fallback_card = None
     if matched_name is None:
-        candidate, sim = _resolve_card(query)
+        candidate, sim = _resolve_card_local(query)
         if candidate is not None and sim >= 0.85:
             local_fallback_card = candidate
 
@@ -287,7 +235,7 @@ def handle_fuzzy(query, options=None):
     single JSON object {query, match, candidates} instead of prompting with
     input(), which would hang an LLM harness forever.
     """
-    from .display import display_api_card, display_card  # local: display imports api
+    from .display import display_card  # local: display imports api
     if not query:
         print("\n  Usage: scryfall fuzzy <card name>")
         return
@@ -321,7 +269,7 @@ def handle_fuzzy(query, options=None):
         elif card:
             display_card(card)
         else:
-            display_api_card(result)
+            display_card(result)
         return
 
     error_body = (result or {}).get("body", {}) or {}
@@ -360,6 +308,6 @@ def handle_fuzzy(query, options=None):
         # Fall back to API
         api_card = scryfall_fuzzy(picked)
         if api_card and not api_card.get("error"):
-            display_api_card(api_card)
+            display_card(api_card)
         else:
             print(f"  Could not find '{picked}' in cache or on Scryfall.")

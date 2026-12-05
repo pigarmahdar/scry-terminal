@@ -10,15 +10,14 @@ import time
 
 from . import state
 from .project import slim_card
-from .state import DB_PATH, ORACLE_PATH, SCHEMA_VERSION, warn
+from .state import SCHEMA_VERSION, warn
 
 # ── SQLite sidecar (Option C, design doc §3) ────────────────────────────
 # The JSONL stays canonical; this DB is a derived, rebuildable index.
 # Stored `data` is exactly the slim_card() projection, so every output layer
-# (display, json/jsonl/csv/tsv) sees what the JSONL path gives it. One field
-# the filters need — color_identity — is NOT in slim_card() output, so it is
-# promoted into its own indexed table rather than smuggled into `data`
-# (which would change machine-mode output and break parity).
+# (display, json/jsonl/csv/tsv) sees what the JSONL path gives it. `color_identity`
+# is also indexed in its own `colors` table so search_color and --commander
+# filter via SQL without scanning JSON blobs.
 
 
 def _sqlite_module():
@@ -48,13 +47,13 @@ def _fts_phrase(term):
 
 def db_status():
     """Return (stale, reason) for the sidecar. Missing counts as stale."""
-    if not os.path.exists(DB_PATH):
+    if not os.path.exists(state.DB_PATH):
         return True, "missing"
     sq = _sqlite_module()
     if sq is None:
         return True, "sqlite3 unavailable"
     try:
-        conn = sq.connect(DB_PATH)
+        conn = sq.connect(state.DB_PATH)
         try:
             meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
         finally:
@@ -64,7 +63,7 @@ def db_status():
     if meta.get("schema_version") != SCHEMA_VERSION:
         return True, "schema version %r (expected %r)" % (meta.get("schema_version"), SCHEMA_VERSION)
     try:
-        st = os.stat(ORACLE_PATH)
+        st = os.stat(state.ORACLE_PATH)
     except OSError:
         return True, "source jsonl missing"
     if float(meta.get("source_mtime", -1)) != st.st_mtime:
@@ -73,23 +72,25 @@ def db_status():
         return True, "source size changed"
     return False, "fresh"
 
-def build_db(verbose=True):
-    """Build the sidecar from ORACLE_PATH: temp file + atomic swap.
+def build_db(verbose=True, record_prices=False):
+    """Build the sidecar from state.ORACLE_PATH: temp file + atomic swap.
 
     Concurrency (design doc §3, "swap-if-still-absent"): a best-effort O_EXCL
     lock stops parallel callers all burning a build. A caller that loses the
     race waits briefly, then uses whatever appeared or proceeds regardless —
     readers never see a partial state.DB because os.replace() swaps in a finished file.
     """
-    import time
     sq = _sqlite_module()
     if sq is None:
         warn("sqlite3 is not available; cannot build index")
         return False
-    cache_dir = os.path.dirname(DB_PATH)
-    os.makedirs(cache_dir, exist_ok=True)
-    lock_path = DB_PATH + ".lock"
-    tmp_path = "%s.build.%d.tmp" % (DB_PATH, os.getpid())
+    db_path = state.DB_PATH
+    oracle_path = state.ORACLE_PATH
+    cache_dir = os.path.dirname(db_path)
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+    lock_path = db_path + ".lock"
+    tmp_path = "%s.build.%d.tmp" % (db_path, os.getpid())
 
     got_lock = False
     try:
@@ -113,8 +114,9 @@ def build_db(verbose=True):
         warn("could not create lock (%s); building without it" % e)
 
     try:
-        st = os.stat(ORACLE_PATH)
+        st = os.stat(oracle_path)
         conn = sq.connect(tmp_path)
+        price_cards = [] if record_prices else None
         try:
             conn.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
             conn.execute("CREATE TABLE cards(rid INTEGER PRIMARY KEY, name TEXT,"
@@ -126,7 +128,7 @@ def build_db(verbose=True):
 
             rows, ft_rows, color_rows = [], [], []
             n = 0
-            with open(ORACLE_PATH, "r", encoding="utf-8") as f:
+            with open(oracle_path, "r", encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -137,14 +139,15 @@ def build_db(verbose=True):
                         continue
                     n += 1                       # rid == JSONL line order (§3)
                     s = slim_card(raw)
+                    if price_cards is not None:
+                        price_cards.append(s)
                     rows.append((n, s.get("name"), (s.get("name") or "").lower(),
                                  s.get("cmc"), s.get("lang", "en"),
                                  raw.get("oracle_id") or "",
                                  json.dumps(s, ensure_ascii=False)))
                     ft_rows.append((n, s.get("name") or "", s.get("oracle_text") or "",
                                     s.get("type_line") or ""))
-                    # color_identity read from RAW: slim_card drops it, but
-                    # search_color and --commander filter on it.
+                    # Index color_identity into `colors` for fast SQL filtering.
                     for col in (raw.get("color_identity") or []):
                         color_rows.append((n, col))
 
@@ -164,10 +167,14 @@ def build_db(verbose=True):
             conn.commit()
         finally:
             conn.close()
-        os.replace(tmp_path, DB_PATH)
+        os.replace(tmp_path, db_path)
         if verbose:
             warn("✓ index built: %s cards, %.1f MB" %
-                 (format(n, ","), os.path.getsize(DB_PATH) / (1024 * 1024)))
+                 (format(n, ","), os.path.getsize(db_path) / (1024 * 1024)))
+        if price_cards:
+            p_count = record_daily_prices(source=price_cards)
+            if verbose and p_count:
+                warn(f"✓ recorded daily price snapshot ({p_count:,} cards)")
         return True
     except Exception as e:
         warn("index build failed: %s (using JSONL scan instead)" % e)
@@ -189,7 +196,7 @@ def open_db():
     if sq is None or not _sqlite_supports_fts5(sq):
         return None
     try:
-        conn = sq.connect(DB_PATH)
+        conn = sq.connect(state.DB_PATH)
         conn.execute("PRAGMA query_only = ON")
         return conn
     except Exception as e:
@@ -204,10 +211,10 @@ def check_cache_age():
     state._CACHE_AGE_WARNED = True
     if os.environ.get("SCRYFALL_NO_CACHE_WARN"):
         return
-    if not os.path.exists(ORACLE_PATH):
+    if not os.path.exists(state.ORACLE_PATH):
         return
     try:
-        mtime = os.stat(ORACLE_PATH).st_mtime
+        mtime = os.stat(state.ORACLE_PATH).st_mtime
         age_days = int((time.time() - mtime) / 86400)
         if age_days > 30:
             warn(f"card cache is {age_days} days old — run 'scry update' to refresh")
@@ -229,7 +236,7 @@ def load_cards():
         return
     if state.CARDS:
         return
-    if not os.path.exists(ORACLE_PATH):
+    if not os.path.exists(state.ORACLE_PATH):
         from .onboarding import handle_missing_cache
         handle_missing_cache()
 
@@ -252,7 +259,7 @@ def load_cards():
 def _load_cards_jsonl():
     """Legacy path: parse every line of the cache into CARDS."""
     state.CARDS = []
-    with open(ORACLE_PATH, "r", encoding="utf-8") as f:
+    with open(state.ORACLE_PATH, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if line:
@@ -387,16 +394,6 @@ def _any_substr_cards(query, limit=None, allowed_colors=None, legal=None, sort=N
     return _query_cards(from_clause, where_clauses, (pat, pat, pat),
                         limit=limit, allowed_colors=allowed_colors, legal=legal, sort=sort)
 
-def _substr_rows(ft_column, query):
-    """Legacy helper: rows matching `query` as raw tuples (kept for compatibility)."""
-    res = _substr_cards(ft_column, query)
-    return [[json.dumps(c, ensure_ascii=False)] for c in res]
-
-def _any_substr_rows(query):
-    """Legacy helper: rows matching `query` as raw tuples (kept for compatibility)."""
-    res = _any_substr_cards(query)
-    return [[json.dumps(c, ensure_ascii=False)] for c in res]
-
 
 # ── Price history time-series storage ────────────────────────────────────
 
@@ -417,9 +414,10 @@ def get_price_history(name_lc: str, currency: str = "usd", limit: int = 30):
         try:
             cur = conn.cursor()
             rows = cur.execute(
-                f"SELECT date, {col} FROM price_history WHERE name_lc = ? AND {col} IS NOT NULL ORDER BY date ASC LIMIT ?",
+                f"SELECT date, {col} FROM price_history WHERE name_lc = ? AND {col} IS NOT NULL ORDER BY date DESC LIMIT ?",
                 (name_lc.lower().strip(), limit)
             ).fetchall()
+            rows.reverse()
             out = []
             for d, p in rows:
                 s_d = str(d)
@@ -455,33 +453,27 @@ def record_daily_prices(source=None, date_int=None):
                 "name_lc TEXT NOT NULL, date INTEGER NOT NULL, "
                 "usd REAL, eur REAL, tix REAL, PRIMARY KEY (name_lc, date))"
             )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_price_name_date ON price_history(name_lc, date)")
 
             records = []
             if source is None:
-                source = ORACLE_PATH
+                source = state.ORACLE_PATH
 
-            if isinstance(source, str) and os.path.exists(source):
-                with open(source, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            c = json.loads(line)
-                            name = c.get("name")
-                            if not name:
+            def _iter_cards(src):
+                if isinstance(src, str) and os.path.exists(src):
+                    with open(src, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
                                 continue
-                            p = c.get("prices") or {}
-                            usd = float(p["usd"]) if p.get("usd") is not None else None
-                            eur = float(p["eur"]) if p.get("eur") is not None else None
-                            tix = float(p["tix"]) if p.get("tix") is not None else None
-                            if usd is not None or eur is not None or tix is not None:
-                                records.append((name.lower().strip(), date_int, usd, eur, tix))
-                        except Exception:
-                            continue
-            elif hasattr(source, "__iter__"):
-                for c in source:
+                            try:
+                                yield json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                elif hasattr(src, "__iter__"):
+                    yield from src
+
+            for c in _iter_cards(source):
+                try:
                     name = c.get("name")
                     if not name:
                         continue
@@ -491,6 +483,8 @@ def record_daily_prices(source=None, date_int=None):
                     tix = float(p["tix"]) if p.get("tix") is not None else None
                     if usd is not None or eur is not None or tix is not None:
                         records.append((name.lower().strip(), date_int, usd, eur, tix))
+                except Exception:
+                    continue
 
             if records:
                 conn.executemany(

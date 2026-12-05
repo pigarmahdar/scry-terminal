@@ -133,7 +133,7 @@ def parse_decklist(text_or_lines: str | List[str]) -> List[Dict[str, Any]]:
 
 def resolve_deck_cards(
     parsed_entries: List[Dict[str, Any]],
-    offline: bool = False,
+    offline: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Resolve card names to card data strictly offline with optional online fallback."""
     from . import aliases
@@ -575,9 +575,13 @@ def analyze_table_dynamic(resolved_items: List[Dict[str, Any]]) -> Dict[str, Any
 
 _FSS_REMINDER_RE = re.compile(r"\([^)]*\)")
 
-_FOUNTAIN_PATTERNS = [
-    re.compile(p, re.IGNORECASE)
-    for p in (
+
+def _combine_patterns(patterns: Tuple[str, ...]) -> re.Pattern:
+    return re.compile("|".join(f"(?:{p})" for p in patterns), re.IGNORECASE)
+
+
+_FOUNTAIN_RE = _combine_patterns(
+    (
         r"\beach player draws?\b",
         r"\ball players draw\b",
         r"\beach player may draw\b",
@@ -599,21 +603,19 @@ _FOUNTAIN_PATTERNS = [
         r"\beach player may cast\b",
         r"\beach player may put a .* card from their hand\b",
     )
-]
+)
 
-_FOUNTAIN_EXCLUSIONS = [
-    re.compile(p, re.IGNORECASE)
-    for p in (
+_FOUNTAIN_EXCL_RE = _combine_patterns(
+    (
         r"\beach player sacrifices\b",
         r"\beach player discards\b",
         r"\beach player loses\b",
         r"\bdestroy all\b",
     )
-]
+)
 
-_SPOTLIGHT_PATTERNS = [
-    re.compile(p, re.IGNORECASE)
-    for p in (
+_SPOTLIGHT_RE = _combine_patterns(
+    (
         r"\byou and target opponent\b",
         r"\bchoose two target players\. each of them\b",
         r"\bdemonstrate\b",
@@ -636,32 +638,29 @@ _SPOTLIGHT_PATTERNS = [
         r"\bcreature you don't control phases out\b",
         r"\bchoose up to .* target .* phase out\b",
     )
-]
+)
 
-_SPOTLIGHT_EXCLUSIONS = [
-    re.compile(p, re.IGNORECASE)
-    for p in (
+_SPOTLIGHT_EXCL_RE = _combine_patterns(
+    (
         r"\bdestroy target\b",
         r"\bexile target\b",
         r"\bdeals?\s+\d+\s+damage to target\b",
         r"\btarget (?:player|opponent) discards\b",
         r"\bcounter target\b",
     )
-]
+)
 
-_SPOTLIGHT_EXCLUSION_EXEMPTIONS = [
-    re.compile(p, re.IGNORECASE)
-    for p in (
+_SPOTLIGHT_EXEMPT_RE = _combine_patterns(
+    (
         r"\bdemonstrate\b",
         r"\bassist\b",
         r"\bgift an? \b",
         r"\btarget opponent gains control\b",
     )
-]
+)
 
-_SHADOW_PATTERNS = [
-    re.compile(p, re.IGNORECASE)
-    for p in (
+_SHADOW_RE = _combine_patterns(
+    (
         r"\bwhenever an opponent draws.*(?:unless|pay)\b",
         r"\bwhenever an opponent casts.*(?:unless|pay)\b",
         r"\bwhenever a player casts their second spell\b",
@@ -677,15 +676,14 @@ _SHADOW_PATTERNS = [
         r"\byou and permanents you control have protection\b",
         r"\bcreatures your opponents control enter.*tapped\b",
     )
-]
+)
 
-_SHADOW_DRAW_PUNISHERS = [
-    re.compile(p, re.IGNORECASE)
-    for p in (
+_SHADOW_DRAW_PUNISHER_RE = _combine_patterns(
+    (
         r"\bwhenever an opponent draws\b",
         r"\bwhenever an opponent casts a spell, (?:they|that player) draws?\b",
     )
-]
+)
 
 
 def analyze_fss_architecture(resolved_items: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -705,20 +703,17 @@ def analyze_fss_architecture(resolved_items: List[Dict[str, Any]]) -> Dict[str, 
         oracle = _FSS_REMINDER_RE.sub("", raw_oracle) if "(" in raw_oracle else raw_oracle
 
         # Fountain evaluation
-        if not any(exc.search(oracle) for exc in _FOUNTAIN_EXCLUSIONS):
-            if any(p.search(oracle) for p in _FOUNTAIN_PATTERNS):
-                fountain_count += count
+        if not _FOUNTAIN_EXCL_RE.search(oracle) and _FOUNTAIN_RE.search(oracle):
+            fountain_count += count
 
         # Spotlight evaluation
-        is_exempt = any(exempt.search(oracle) for exempt in _SPOTLIGHT_EXCLUSION_EXEMPTIONS)
-        if is_exempt or not any(exc.search(oracle) for exc in _SPOTLIGHT_EXCLUSIONS):
-            if any(p.search(oracle) for p in _SPOTLIGHT_PATTERNS):
-                spotlight_count += count
+        if (_SPOTLIGHT_EXEMPT_RE.search(oracle) or not _SPOTLIGHT_EXCL_RE.search(oracle)) and _SPOTLIGHT_RE.search(oracle):
+            spotlight_count += count
 
         # Shadow evaluation
-        if any(p.search(oracle) for p in _SHADOW_PATTERNS):
+        if _SHADOW_RE.search(oracle):
             shadow_count += count
-            if any(p.search(oracle) for p in _SHADOW_DRAW_PUNISHERS):
+            if not has_shadow_draw_punisher and _SHADOW_DRAW_PUNISHER_RE.search(oracle):
                 has_shadow_draw_punisher = True
 
     # Intensity tiers: faint (<=3), present (4-9), defining (>=10)
@@ -861,17 +856,19 @@ def analyze_engine_balance(resolved_items: List[Dict[str, Any]]) -> Dict[str, An
     best_total = 0
     theme_counts: Dict[str, Tuple[int, int]] = {}
 
+    card_oracles = [
+        (item["entry"]["count"], item["card"].get("oracle_text", "").lower())
+        for item in resolved_items
+    ]
     for theme in _ENGINE_THEMES:
         enablers = 0
         payoffs = 0
-        for item in resolved_items:
-            card = item["card"]
-            count = item["entry"]["count"]
-            oracle = card.get("oracle_text", "").lower()
-
-            if any(e in oracle for e in theme["enablers"]):
+        theme_enablers = theme["enablers"]
+        theme_payoffs = theme["payoffs"]
+        for count, oracle in card_oracles:
+            if any(e in oracle for e in theme_enablers):
                 enablers += count
-            if any(p in oracle for p in theme["payoffs"]):
+            if any(p in oracle for p in theme_payoffs):
                 payoffs += count
 
         theme_counts[theme["name"]] = (enablers, payoffs)
@@ -1071,7 +1068,7 @@ def run_deck_analysis(
     deck_name: str = "Decklist",
     target_format: str = "commander",
     commander_override: Optional[str] = None,
-    offline: bool = False,
+    offline: bool = True,
 ) -> Dict[str, Any]:
     """Execute complete decklist analysis and return the comprehensive diagnostic dictionary."""
     parsed = parse_decklist(text_or_lines)

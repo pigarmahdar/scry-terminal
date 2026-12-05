@@ -14,7 +14,7 @@ from typing import Any
 from . import __version__ as _scry_version
 from . import state
 from .api import resolve_fuzzy
-from .project import slim_card, text_card
+from .project import _as_slim, oracle_record
 from .search import (
     search_cmc,
     search_color,
@@ -24,8 +24,10 @@ from .search import (
     search_oracle,
     search_rulings,
     search_text,
+    search_type as _search_by_type,
 )
-from .store import DB_PATH, ORACLE_PATH, SCHEMA_VERSION, db_status, load_cards
+from .state import SCHEMA_VERSION
+from .store import db_status, load_cards
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "scryfall-mcp"
@@ -217,12 +219,7 @@ def _tool_oracle(args: dict[str, Any]) -> str:
 
     load_cards()
     records, total, mode = search_oracle(name, limit=limit)
-    out = []
-    for card, printings in records:
-        c_proj = text_card(card)
-        if printings > 1:
-            c_proj["printings"] = printings
-        out.append(c_proj)
+    out = [oracle_record(card, printings) for card, printings in records]
 
     payload = {
         "query": name,
@@ -231,6 +228,16 @@ def _tool_oracle(args: dict[str, Any]) -> str:
         "cards": out,
     }
     return json.dumps(payload, indent=2)
+
+
+_SEARCH_DISPATCH = {
+    "name": search_name,
+    "text": search_text,
+    "type": _search_by_type,
+    "color": search_color,
+    "cmc": search_cmc,
+    "keyword": search_keyword,
+}
 
 
 def _tool_search(args: dict[str, Any]) -> str:
@@ -248,25 +255,13 @@ def _tool_search(args: dict[str, Any]) -> str:
 
     if commander:
         from .search import _resolve_commander_identity
-        _resolve_commander_identity(commander)
+        commander = _resolve_commander_identity(commander)
 
-    if search_type == "name":
-        results = search_name(query, limit=limit, commander=commander, legal=legal, sort=sort_field)
-    elif search_type == "text":
-        results = search_text(query, limit=limit, commander=commander, legal=legal, sort=sort_field)
-    elif search_type == "type":
-        results = search_type(query, limit=limit, commander=commander, legal=legal, sort=sort_field)
-    elif search_type == "color":
-        results = search_color(query, limit=limit, commander=commander, legal=legal, sort=sort_field)
-    elif search_type == "cmc":
-        results = search_cmc(query, limit=limit, commander=commander, legal=legal, sort=sort_field)
-    elif search_type == "keyword":
-        results = search_keyword(query, limit=limit, commander=commander, legal=legal, sort=sort_field)
-    else:
-        results = search_general(query, limit=limit, commander=commander, legal=legal, sort=sort_field)
+    search_fn = _SEARCH_DISPATCH.get(search_type, search_general)
+    results = search_fn(query, limit=limit, commander=commander, legal=legal, sort=sort_field)
 
     total = getattr(results, "total", len(results))
-    cards = [slim_card(c) for c in results]
+    cards = [_as_slim(c) for c in results]
 
     payload = {
         "query": query,
@@ -302,7 +297,7 @@ def _tool_price(args: dict[str, Any]) -> str:
 
     load_cards()
     results = search_name(name, limit=limit, sort="price")
-    cards = [slim_card(c) for c in results]
+    cards = [_as_slim(c) for c in results]
 
     payload = {
         "query": name,
@@ -314,17 +309,19 @@ def _tool_price(args: dict[str, Any]) -> str:
 
 def _tool_doctor(args: dict[str, Any]) -> str:
     is_stale, reason = db_status()
+    db_path = state.DB_PATH
+    oracle_path = state.ORACLE_PATH
     payload = {
-        "db_path": DB_PATH,
-        "oracle_path": ORACLE_PATH,
+        "db_path": db_path,
+        "oracle_path": oracle_path,
         "schema_version": SCHEMA_VERSION,
-        "db_exists": os.path.exists(DB_PATH),
-        "source_exists": os.path.exists(ORACLE_PATH),
+        "db_exists": os.path.exists(db_path),
+        "source_exists": os.path.exists(oracle_path),
         "is_stale": is_stale,
         "status_reason": reason,
         "db_mode_active": bool(state.DB_MODE),
     }
-    if os.path.exists(DB_PATH) and state.DB is not None:
+    if os.path.exists(db_path) and state.DB is not None:
         try:
             row = state.DB.execute("SELECT count(*) FROM cards").fetchone()
             payload["indexed_cards"] = row[0] if row else 0

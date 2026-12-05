@@ -112,37 +112,7 @@ def display_rulings(card_name, rulings):
     print()
 
 
-def display_api_card(card):
-    """Display a card from API JSON (same format as Oracle cache but may have extra fields)."""
-    name = card.get("name", "Unknown")
-    mana = card.get("mana_cost", "—")
-    cmc = card.get("cmc", "?")
-    cmc_display = int(cmc) if isinstance(cmc, (int, float)) and cmc == int(cmc) else cmc
-    type_line = card.get("type_line", "—")
-    oracle = card.get("oracle_text", "—")
-    power = card.get("power")
-    toughness = card.get("toughness")
-    colors = card.get("color_identity", [])
-    keywords = card.get("keywords", [])
-    legalities = card.get("legalities", {})
-
-    colour_str = " ".join(COLOUR_SYMBOLS.get(c, c) for c in colors) if colors else "—"
-    pt = f" ({power}/{toughness})" if power and toughness else ""
-    legal_formats = [
-        f
-        for f, v in legalities.items()
-        if v == "legal" and f in ("commander", "modern", "legacy", "pauper", "vintage")
-    ]
-    legal_str = ", ".join(legal_formats) if legal_formats else "none"
-
-    print("\n  " + c(name, "1;33") + "  " + mana + "  (CMC " + str(cmc_display) + ")")
-    print(f"       {type_line}{pt}")
-    print(f"       {colour_str}")
-    if keywords:
-        print(f"       Keywords: {', '.join(keywords)}")
-    print(f"       {oracle}")
-    print(f"       Legal: {legal_str}")
-    print(f"       {card.get('scryfall_uri', '')}")
+display_api_card = display_card
 
 
 # ── Price display ─────────────────────────────────────────────────────
@@ -234,7 +204,7 @@ def _safe_filename(name):
     return cleaned.strip() or "card"
 
 
-def _pick_image(card, size="png", border=None):
+def _pick_image(card, size="png"):
     """Pick an image URI from a card dict. Returns (uri, ext) or (None, None)."""
     import urllib.parse
 

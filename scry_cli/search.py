@@ -4,16 +4,18 @@ Each returns a list of card dicts in cache order (DB_MODE) or cache order via
 CARDS (legacy). ORDER BY rid mirrors JSONL line order so --limit tie-breaking
 inside sort_results (a stable sort) picks the same survivors as before.
 """
+import difflib
 import json
 import random as rng
+import re
 
 from . import state
-from .project import text_card  # noqa: F401  (oracle display projection)
 from .state import fmt, warn
 from .store import (
     SearchResult,
     _any_substr_cards,
     _commander_clause,
+    _fts_phrase,
     _hydrate,
     _legal_clause,
     _like_pattern,
@@ -188,7 +190,7 @@ def search_rulings(query):
 # picks the same survivors as before.
 
 def _legacy_finish(results, limit=None, commander=None, legal=None, sort=None):
-    if commander or legal:
+    if (commander is not None and commander != "") or legal:
         results = apply_filters(results, commander=commander, legal=legal)
     if sort:
         results = sort_results(results, sort)
@@ -196,10 +198,15 @@ def _legacy_finish(results, limit=None, commander=None, legal=None, sort=None):
     shown = results[:limit] if limit is not None else results
     return SearchResult(shown, total=total)
 
+def _resolve_optional_commander(commander):
+    if commander is None or commander == "":
+        return None
+    return _resolve_commander_identity(commander)
+
 def search_name(query, exact=False, limit=None, commander=None, legal=None, sort=None):
     query_lower = query.lower().strip('"')
     if state.DB_MODE:
-        allowed = _resolve_commander_identity(commander) if commander else None
+        allowed = _resolve_optional_commander(commander)
         if exact:
             res = _query_cards("cards c", ["c.name_lc = ?"], (query_lower,),
                                limit=limit, allowed_colors=allowed, legal=legal, sort=sort)
@@ -233,7 +240,7 @@ def search_name(query, exact=False, limit=None, commander=None, legal=None, sort
 def search_text(query, limit=None, commander=None, legal=None, sort=None):
     query_lower = query.lower()
     if state.DB_MODE:
-        allowed = _resolve_commander_identity(commander) if commander else None
+        allowed = _resolve_optional_commander(commander)
         return _substr_cards("oracle_text", query_lower,
                              limit=limit, allowed_colors=allowed, legal=legal, sort=sort)
     results = []
@@ -246,7 +253,7 @@ def search_text(query, limit=None, commander=None, legal=None, sort=None):
 def search_type(query, limit=None, commander=None, legal=None, sort=None):
     query_lower = query.lower()
     if state.DB_MODE:
-        allowed = _resolve_commander_identity(commander) if commander else None
+        allowed = _resolve_optional_commander(commander)
         return _substr_cards("type_line", query_lower,
                              limit=limit, allowed_colors=allowed, legal=legal, sort=sort)
     results = []
@@ -270,7 +277,7 @@ def search_color(colors, limit=None, commander=None, legal=None, sort=None):
             "Use only W, U, B, R, G (e.g. WG, BGR)."
         )
     if state.DB_MODE:
-        allowed = _resolve_commander_identity(commander) if commander else None
+        allowed = _resolve_optional_commander(commander)
         if not colors_upper:
             # Empty set is a subset of every colour identity (legacy semantics).
             return _query_cards("cards c", [], (),
@@ -314,7 +321,7 @@ def search_cmc(expr, limit=None, commander=None, legal=None, sort=None):
         raise ValueError(f"mana value cannot be negative: {val}")
 
     if state.DB_MODE:
-        allowed = _resolve_commander_identity(commander) if commander else None
+        allowed = _resolve_optional_commander(commander)
         col_op = {"<=": "<=", ">=": ">=", "=": "="}[op]
         return _query_cards("cards c", [f"c.cmc {col_op} ?"], (val,),
                             limit=limit, allowed_colors=allowed, legal=legal, sort=sort)
@@ -330,7 +337,7 @@ def search_cmc(expr, limit=None, commander=None, legal=None, sort=None):
 def search_keyword(query, limit=None, commander=None, legal=None, sort=None):
     query_lower = query.lower()
     if state.DB_MODE:
-        allowed = _resolve_commander_identity(commander) if commander else None
+        allowed = _resolve_optional_commander(commander)
         clause = ("EXISTS (SELECT 1 FROM json_each(c.data, '$.keywords') j"
                   " WHERE lower(j.value) LIKE ? ESCAPE '\\')")
         return _query_cards("cards c", [clause], (_like_pattern(query_lower),),
@@ -346,7 +353,7 @@ def search_general(query, limit=None, commander=None, legal=None, sort=None):
     """Search across name, oracle text, and type line."""
     query_lower = query.lower()
     if state.DB_MODE:
-        allowed = _resolve_commander_identity(commander) if commander else None
+        allowed = _resolve_optional_commander(commander)
         res = _any_substr_cards(query_lower, limit=limit, allowed_colors=allowed, legal=legal, sort=sort)
         if not res:
             from . import aliases
@@ -385,7 +392,7 @@ def search_general(query, limit=None, commander=None, legal=None, sort=None):
 
 def search_random(commander=None, legal=None):
     if state.DB_MODE:
-        allowed = _resolve_commander_identity(commander) if commander else None
+        allowed = _resolve_optional_commander(commander)
         where_parts = []
         params = []
         l_clause, l_params = _legal_clause(legal)
@@ -405,6 +412,81 @@ def search_random(commander=None, legal=None):
         cards = apply_filters(cards, commander=commander, legal=legal)
     return SearchResult([rng.choice(cards)] if cards else [], total=1 if cards else 0)
 
+# ── Offline similarity & local card resolution ──────────────────────────
+def _similarity(query, name):
+    """Similarity score of query vs card name (0..1), with word-start bonus."""
+    q, n = query.lower(), name.lower()
+    ratio = difflib.SequenceMatcher(None, q, n).ratio()
+    # Bonus if every query word lines up with a word in the name
+    q_words = [w for w in re.split(r'\s+', q) if w]
+    n_words = re.split(r'\s+', n)
+    if q_words and all(any(nw.startswith(qw) or qw.startswith(nw) for nw in n_words) for qw in q_words):
+        return max(ratio, 0.95)
+    # Typo-tolerant: most query words found inside the name (e.g. "sol rng" → Sol Ring)
+    contained = sum(1 for qw in q_words if len(qw) >= 2 and qw in n)
+    if q_words and contained / len(q_words) >= 0.75:
+        return max(ratio, 0.85)
+    return ratio
+
+
+def _all_db_cards():
+    """Every cached card as dicts, cache order. Used only by rare fallbacks."""
+    return _hydrate(state.DB.execute("SELECT data FROM cards ORDER BY rid").fetchall())
+
+
+def _typo_candidates(words):
+    """Cards whose name shares a >=3-char substring with any of `words`."""
+    seen, out = set(), []
+    for w in words:
+        for row in state.DB.execute(
+                "SELECT c.rid, c.data FROM cards c JOIN cards_ft f ON f.rowid = c.rid"
+                " WHERE f.name MATCH ? ORDER BY c.rid", (_fts_phrase(w),)):
+            if row[0] not in seen:
+                seen.add(row[0])
+                out.append(json.loads(row[1]))
+    return out
+
+
+def _resolve_card_local(query):
+    """Strictly offline card resolution: alias -> exact -> partial -> word-level typo."""
+    from . import aliases
+    alias_canon = aliases.resolve_alias(query)
+    lookup_query = alias_canon if alias_canon else query
+
+    local_exact = search_name(lookup_query, exact=True)
+    if not local_exact and lookup_query != query:
+        local_exact = search_name(query, exact=True)
+    if local_exact:
+        return local_exact[0], 1.0
+
+    local_partial = search_name(lookup_query)
+    if not local_partial and lookup_query != query:
+        local_partial = search_name(query)
+
+    if not local_partial and len(query.split()) >= 2:
+        q_words = [w.lower() for w in re.split(r'\s+', query) if len(w) >= 2]
+        if state.DB_MODE and q_words and all(len(w) >= 3 for w in q_words):
+            pool = _typo_candidates(q_words)
+        else:
+            pool = state.CARDS if not state.DB_MODE else _all_db_cards()
+        local_typo = []
+        for card in pool:
+            n_words = re.split(r'\s+', card.get("name", "").lower())
+            hits = sum(1 for qw in q_words
+                       if any(difflib.SequenceMatcher(None, qw, nw).ratio() >= 0.6 for nw in n_words))
+            if hits == len(q_words):
+                local_typo.append(card)
+        if local_typo:
+            best = max(local_typo, key=lambda c: _similarity(query, c.get("name", "")))
+            return best, _similarity(query, best.get("name", ""))
+
+    if local_partial:
+        best = max(local_partial, key=lambda c: _similarity(query, c.get("name", "")))
+        return best, _similarity(query, best.get("name", ""))
+
+    return None, 0.0
+
+
 # ── Apply filters ───────────────────────────────────────────────────────
 def _resolve_commander_identity(commander):
     """Resolve a commander constraint to a set of allowed color identity letters (WUBRG).
@@ -415,6 +497,9 @@ def _resolve_commander_identity(commander):
 
     Raises ValueError if input cannot be resolved to a valid color identity or card.
     """
+    if isinstance(commander, (set, frozenset)):
+        return set(commander)
+
     if not commander or not str(commander).strip():
         return set()
 
@@ -425,23 +510,10 @@ def _resolve_commander_identity(commander):
     if len(c_upper) <= 5 and set(c_upper).issubset({"W", "U", "B", "R", "G", "C"}):
         return set(c_upper) - {"C"}
 
-    # Attempt to resolve as card name from local cache
-    exact = search_name(c_str, exact=True)
-    if exact:
-        return set(exact[0].get("color_identity", []))
-
-    partial = search_name(c_str, exact=False)
-    if partial:
-        return set(partial[0].get("color_identity", []))
-
-    # Try typo/fuzzy resolution via api._resolve_card if available
-    try:
-        from .api import _resolve_card
-        card, sim = _resolve_card(c_str)
-        if card and sim >= 0.7:
-            return set(card.get("color_identity", []))
-    except Exception:
-        pass
+    # Strictly offline local resolution (exact -> partial -> local typo)
+    card, sim = _resolve_card_local(c_str)
+    if card and sim >= 0.7:
+        return set(card.get("color_identity", []))
 
     raise ValueError(
         f"Invalid commander '{commander}': must be WUBRG color letters (e.g. 'WG', 'UBR') or a known card name."
@@ -449,7 +521,7 @@ def _resolve_commander_identity(commander):
 
 
 def apply_filters(results, commander=None, legal=None):
-    if commander:
+    if commander is not None and commander != "":
         allowed = _resolve_commander_identity(commander)
         results = [c for c in results if set(c.get("color_identity", [])).issubset(allowed)]
     if legal:

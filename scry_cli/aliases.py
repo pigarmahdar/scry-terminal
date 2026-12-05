@@ -56,6 +56,20 @@ def normalize_alias_key(key: str) -> str:
     )
 
 
+def _load_alias_file(path: str, target: Dict[str, str]) -> None:
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        target[normalize_alias_key(k)] = v.strip()
+    except Exception:
+        pass
+
+
 def get_alias_map() -> Dict[str, str]:
     """Return the merged alias dictionary (lowercase alias -> canonical card name)."""
     global _ALIAS_CACHE
@@ -63,30 +77,8 @@ def get_alias_map() -> Dict[str, str]:
         return _ALIAS_CACHE
 
     aliases: Dict[str, str] = {}
-
-    # 1. Load bundled aliases
-    if os.path.exists(_BUNDLED_ALIASES_PATH):
-        try:
-            with open(_BUNDLED_ALIASES_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    for k, v in data.items():
-                        if isinstance(k, str) and isinstance(v, str):
-                            aliases[normalize_alias_key(k)] = v.strip()
-        except Exception:
-            pass
-
-    # 2. Merge user overrides if present
-    if os.path.exists(_USER_ALIASES_PATH):
-        try:
-            with open(_USER_ALIASES_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    for k, v in data.items():
-                        if isinstance(k, str) and isinstance(v, str):
-                            aliases[normalize_alias_key(k)] = v.strip()
-        except Exception:
-            pass
+    _load_alias_file(_BUNDLED_ALIASES_PATH, aliases)
+    _load_alias_file(_USER_ALIASES_PATH, aliases)
 
     _ALIAS_CACHE = aliases
     return _ALIAS_CACHE

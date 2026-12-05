@@ -8,7 +8,6 @@ import json
 import sys
 
 from . import state
-from .state import VALID_FORMATS  # noqa: F401  (read by resolve_format callers)
 
 # ── Machine-readable projection of a card ───────────────────────────────
 IMAGE_FIELDS = ("small", "normal", "large", "png")
@@ -68,17 +67,28 @@ def slim_card(card):
 TEXT_FIELDS = ("name", "mana_cost", "cmc", "type_line", "colors",
                "power", "toughness", "oracle_text", "keywords")
 
+def _as_slim(card):
+    """Return card directly if already a canonical slim_card() dict (e.g. from SQLite)."""
+    return card if card.get("version") == 1 else slim_card(card)
+
 def text_card(card):
     """Project a card down to its canonical rules text (see TEXT_FIELDS)."""
-    s = slim_card(card)
+    s = _as_slim(card)
     return {k: s[k] for k in TEXT_FIELDS}
+
+def oracle_record(card, printings=1):
+    """Canonical oracle projection, adding printing count when deduplicated."""
+    out = text_card(card)
+    if printings > 1:
+        out["printings"] = printings
+    return out
 
 CSV_COLUMNS = ["name", "lang", "mana_cost", "cmc", "type_line", "colors", "color_identity",
                "power", "toughness", "oracle_text", "keywords",
                "usd", "usd_foil", "eur", "tix", "scryfall_uri"]
 
 def _csv_row(card):
-    s = slim_card(card)
+    s = _as_slim(card)
     p = s["prices"]
     return [s["name"], s["lang"], s["mana_cost"], s["cmc"], s["type_line"],
             "|".join(s["colors"]) or "", "|".join(s["color_identity"]) or "",
@@ -92,11 +102,11 @@ def emit_records(cards):
     """Write result cards to stdout in the active MODE (pretty handled elsewhere)."""
     import csv as _csv
     if state.MODE == "json":
-        json.dump([slim_card(c_) for c_ in cards], sys.stdout, ensure_ascii=False, default=str)
+        json.dump([_as_slim(c_) for c_ in cards], sys.stdout, ensure_ascii=False, default=str)
         sys.stdout.write("\n")
     elif state.MODE == "jsonl":
         for c_ in cards:
-            sys.stdout.write(json.dumps(slim_card(c_), ensure_ascii=False, default=str) + "\n")
+            sys.stdout.write(json.dumps(_as_slim(c_), ensure_ascii=False, default=str) + "\n")
     elif state.MODE in ("csv", "tsv"):
         writer = _csv.writer(sys.stdout, delimiter="," if state.MODE == "csv" else "\t",
                              lineterminator="\n")

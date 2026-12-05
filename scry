@@ -3,8 +3,7 @@
 
 The implementation lives in the scry_cli/ package next to this file (see
 README "Project layout"). This shim keeps the install story simple — `chmod +x
-scry` still works, and `update_cache.sh` calling `./scry reindex` still
-works.
+scry` works directly from a source checkout.
 """
 import os
 import sys
